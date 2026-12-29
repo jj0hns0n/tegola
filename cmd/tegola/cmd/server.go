@@ -19,16 +19,22 @@ import (
 )
 
 var (
-	serverPort      string
-	serverNoCache   bool
-	defaultHTTPPort = ":8080"
+	serverPort    string
+	serverNoCache bool
+	// serverDontClean and serverPrintConfig apply when data files are named in place of a config
+	serverDontClean   bool
+	serverPrintConfig bool
+	defaultHTTPPort   = ":8080"
 )
 
 var serverCmd = &cobra.Command{
-	Use:     "serve",
+	Use:     "serve [data files]",
 	Short:   "Use tegola as a tile server",
 	Aliases: []string{"server"},
-	Long:    `Use tegola as a vector tile server. Maps tiles will be served at /maps/:map_name/:z/:x/:y`,
+	Long: `Use tegola as a vector tile server. Maps tiles will be served at /maps/:map_name/:z/:x/:y
+
+With data files in place of --config (GeoParquet: .parquet, .geoparquet), tegola writes a config
+for them and serves every layer in a map named "files". Use --print-config to see that config.`,
 	Run: func(cmd *cobra.Command, args []string) {
 		gdcmd.New()
 		gdcmd.OnComplete(provider.Cleanup)
