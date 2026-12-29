@@ -3,6 +3,8 @@ package ducklake
 import (
 	"bytes"
 	"context"
+	"database/sql"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,7 +15,10 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/go-spatial/geom"
 	"github.com/go-spatial/geom/slippy"
 
@@ -60,8 +65,17 @@ func makeLake(t *testing.T, attach string) string {
 		t.Skip("the duckdb command is not on the PATH")
 	}
 	dir := t.TempDir()
-	duckdb(t, dir, "LOAD spatial; ATTACH '"+attach+"' AS lake (DATA_PATH 'files/');"+lakeSQL)
+	writeLake(t, dir, attach, "files/")
 	return dir
+}
+
+// writeLake writes the test lake with DuckDB, run in dir.
+func writeLake(t *testing.T, dir, attach, dataPath string) {
+	t.Helper()
+	if _, err := exec.LookPath("duckdb"); err != nil {
+		t.Skip("the duckdb command is not on the PATH")
+	}
+	duckdb(t, dir, "LOAD spatial; ATTACH '"+attach+"' AS lake (DATA_PATH '"+dataPath+"');"+lakeSQL)
 }
 
 type feat struct {
@@ -100,7 +114,12 @@ func openFiles(p *Provider) int {
 
 func testLake(t *testing.T, attach, catalog string) {
 	dir := makeLake(t, attach)
-	uri := strings.Replace(catalog, "DIR", dir, 1)
+	checkLake(t, dir, attach, strings.Replace(catalog, "DIR", dir, 1))
+}
+
+// checkLake compares what the provider serves from the catalog at uri with
+// what DuckDB, run in dir, reads from the same lake.
+func checkLake(t *testing.T, dir, attach, uri string) {
 	tp, err := NewTileProvider(dict.Dict{ConfigKeyCatalog: uri}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -225,6 +244,117 @@ func TestSQLiteCatalog(t *testing.T) {
 
 func TestDuckDBCatalog(t *testing.T) {
 	testLake(t, "ducklake:lake.ducklake", "DIR/lake.ducklake")
+}
+
+// TestPostgresCatalog needs a PostgreSQL server, named by DUCKLAKE_TEST_POSTGRES
+// as connection keywords without a dbname ("host=127.0.0.1 port=5432 user=lake").
+// It makes a database for the lake's catalog and drops it afterwards.
+func TestPostgresCatalog(t *testing.T) {
+	conn := os.Getenv("DUCKLAKE_TEST_POSTGRES")
+	if conn == "" {
+		t.Skip("DUCKLAKE_TEST_POSTGRES is not set")
+	}
+	db, err := sql.Open("pgx", conn+" dbname=postgres")
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := fmt.Sprintf("ducklake_test_%d", time.Now().UnixNano())
+	if _, err := db.Exec("CREATE DATABASE " + name); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := db.Exec("DROP DATABASE " + name + " WITH (FORCE)"); err != nil {
+			t.Errorf("dropping the test database: %v", err)
+		}
+		db.Close()
+	})
+	dir := t.TempDir()
+	lake := "postgres:dbname=" + name + " " + conn
+	// a catalog in a server has no directory of its own, so the data path is absolute
+	writeLake(t, dir, "ducklake:"+lake, filepath.Join(dir, "files")+"/")
+	checkLake(t, dir, "ducklake:"+lake, lake)
+}
+
+// TestS3Data needs a bucket, named by DUCKLAKE_TEST_S3 as s3://bucket or
+// s3://bucket/prefix, and the usual AWS environment (AWS_ENDPOINT_URL for a
+// store that is not AWS). It copies the files of a lake there, reads the lake
+// with that data path, and removes the copies.
+func TestS3Data(t *testing.T) {
+	target := strings.TrimSuffix(os.Getenv("DUCKLAKE_TEST_S3"), "/")
+	if target == "" {
+		t.Skip("DUCKLAKE_TEST_S3 is not set")
+	}
+	bucket, prefix, _ := strings.Cut(strings.TrimPrefix(target, "s3://"), "/")
+	if prefix != "" {
+		prefix += "/"
+	}
+	prefix += fmt.Sprintf("ducklake-test-%d/", time.Now().UnixNano())
+
+	dir := makeLake(t, "ducklake:sqlite:lake.sqlite")
+	api, err := s3API()
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := filepath.Join(dir, "files")
+	var keys []string
+	t.Cleanup(func() {
+		for _, key := range keys {
+			if _, err := api.DeleteObject(&s3.DeleteObjectInput{Bucket: &bucket, Key: aws.String(key)}); err != nil {
+				t.Errorf("removing %v: %v", key, err)
+			}
+		}
+	})
+	err = filepath.Walk(files, func(path string, fi os.FileInfo, err error) error {
+		if err != nil || fi.IsDir() {
+			return err
+		}
+		rel, _ := filepath.Rel(files, path)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		key := prefix + filepath.ToSlash(rel)
+		if _, err := api.PutObject(&s3.PutObjectInput{Bucket: &bucket, Key: &key, Body: bytes.NewReader(data)}); err != nil {
+			return err
+		}
+		keys = append(keys, key)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	catalog := filepath.Join(dir, "lake.sqlite")
+	open := func(dataPath string) *Provider {
+		cfg := dict.Dict{ConfigKeyCatalog: catalog}
+		if dataPath != "" {
+			cfg[ConfigKeyDataPath] = dataPath
+		}
+		tp, err := NewTileProvider(cfg, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := tp.(*Provider)
+		t.Cleanup(func() { p.Close() })
+		return p
+	}
+	local, remote := open(""), open("s3://"+bucket+"/"+prefix)
+	for _, layer := range []string{"places", "geo_areas"} {
+		want, got := tileFeatures(t, local, layer, 0, 0, 0), tileFeatures(t, remote, layer, 0, 0, 0)
+		if len(want) == 0 || len(got) != len(want) {
+			t.Errorf("%s: %d features from the bucket, %d from local files", layer, len(got), len(want))
+		}
+		for id, w := range want {
+			if g, ok := got[id]; !ok || g.name != w.name || len(g.tags) != len(w.tags) {
+				t.Errorf("%s: feature %d from the bucket is %v, want %v", layer, id, g, w)
+				break
+			}
+		}
+	}
+	// a tile over Europe reads one file of places, by range requests
+	if n := len(tileFeatures(t, remote, "places", 4, 8, 5)); n == 0 {
+		t.Error("no feature in the tile over Europe")
+	}
 }
 
 func TestCatalogErrors(t *testing.T) {
