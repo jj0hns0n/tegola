@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -83,5 +84,46 @@ func TestConfigForFiles(t *testing.T) {
 	}
 	if _, err := configForFiles([]string{filepath.Join(dir, "none.parquet")}, "", false); err == nil {
 		t.Errorf("a missing file gave no error")
+	}
+}
+
+// TestConfigForDuckLake writes a lake with DuckDB and checks the config written
+// for its catalog. It is skipped when the duckdb command or its extensions are not there.
+func TestConfigForDuckLake(t *testing.T) {
+	if _, err := exec.LookPath("duckdb"); err != nil {
+		t.Skip("the duckdb command is not on the PATH")
+	}
+	dir := t.TempDir()
+	cmd := exec.Command("duckdb", "-c", `LOAD spatial; ATTACH 'ducklake:sqlite:lake.sqlite' AS lake (DATA_PATH 'files/'); USE lake;
+CREATE TABLE roads AS SELECT i AS id, 'r'||i AS name, ST_MakeLine(ST_Point(i, i), ST_Point(i+1, i+0.5)) AS geom FROM range(20) t(i);
+CREATE SCHEMA other; CREATE TABLE other.spots AS SELECT i AS n, ST_Point(-i, -i) AS geom FROM range(10) t(i);
+CREATE TABLE plain (a INTEGER);`)
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Skipf("duckdb could not write the lake (%v): %s", err, out)
+	}
+
+	text, err := configForFiles([]string{"ducklake:sqlite:" + filepath.Join(dir, "lake.sqlite")}, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf, err := config.Parse(strings.NewReader(text), "test")
+	if err != nil {
+		t.Fatalf("the written config does not parse: %v\n%s", err, text)
+	}
+	if err := conf.Validate(); err != nil {
+		t.Fatalf("the written config is not valid: %v\n%s", err, text)
+	}
+	for _, want := range []string{
+		`type = "ducklake"`, `table = "main.roads"`, `table = "other.spots"`,
+		`provider_layer = "lake.roads"`, `provider_layer = "lake.other_spots"`,
+		`fields = ["id", "name"]`, `bounds = [-9.0, -9.0, 20.0, 19.5]`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("the config lacks %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "plain") {
+		t.Errorf("a table without a geometry column is in the config:\n%s", text)
 	}
 }

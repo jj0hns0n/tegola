@@ -9,6 +9,7 @@ import (
 
 	"github.com/go-spatial/geom"
 
+	"github.com/go-spatial/tegola/provider/ducklake"
 	"github.com/go-spatial/tegola/provider/geoparquet"
 )
 
@@ -121,12 +122,36 @@ func configForFiles(paths []string, port string, dontClean bool) (string, error)
 	for _, path := range paths {
 		ext := strings.ToLower(filepath.Ext(path))
 		open, ok := fileOpeners[ext]
+		if isLake := strings.HasPrefix(path, "ducklake:"); isLake || ext == ".ducklake" {
+			// a DuckLake catalog: a connection string, or a catalog file
+			catalog, name := path, "lake"
+			if !isLake {
+				abs, err := filepath.Abs(path)
+				if err != nil {
+					return "", err
+				}
+				catalog, name = abs, configName(path)
+			}
+			used[name]++
+			if n := used[name]; n > 1 {
+				name = fmt.Sprintf("%s_%d", name, n)
+			}
+			src, err := openDuckLake(catalog, name)
+			if err != nil {
+				return "", fmt.Errorf("%v: %w", path, err)
+			}
+			b.WriteString(src.toml)
+			b.WriteByte('\n')
+			layers = append(layers, src.layers...)
+			bounds = addBounds(bounds, src.bounds)
+			continue
+		}
 		if !ok {
 			known := make([]string, 0, len(fileOpeners))
 			for e := range fileOpeners {
 				known = append(known, e)
 			}
-			return "", fmt.Errorf("%v: files ending in %q cannot be served directly (supported: %v)", path, ext, strings.Join(sortedStrings(known), ", "))
+			return "", fmt.Errorf("%v: files ending in %q cannot be served directly (supported: %v, and a DuckLake catalog as ducklake:... or a .ducklake file)", path, ext, strings.Join(sortedStrings(known), ", "))
 		}
 		abs, err := filepath.Abs(path)
 		if err != nil {
@@ -144,14 +169,7 @@ func configForFiles(paths []string, port string, dontClean bool) (string, error)
 		b.WriteString(src.toml)
 		b.WriteByte('\n')
 		layers = append(layers, src.layers...)
-		if src.bounds != nil {
-			if bounds == nil {
-				e := *src.bounds
-				bounds = &e
-			} else {
-				bounds.Add(src.bounds)
-			}
-		}
+		bounds = addBounds(bounds, src.bounds)
 	}
 	if len(layers) == 0 {
 		return "", fmt.Errorf("the files hold no layers")
@@ -189,4 +207,54 @@ func sortedStrings(s []string) []string {
 		}
 	}
 	return s
+}
+
+// addBounds widens an extent, which may be nil, by another, which may be nil.
+func addBounds(to, more *geom.Extent) *geom.Extent {
+	if more == nil {
+		return to
+	}
+	if to == nil {
+		e := *more
+		return &e
+	}
+	to.Add(more)
+	return to
+}
+
+// openDuckLake writes a provider for a DuckLake catalog, with a layer for
+// every table that has a geometry column.
+func openDuckLake(catalog, name string) (*fileSource, error) {
+	info, err := ducklake.Inspect(catalog)
+	if err != nil {
+		return nil, err
+	}
+	if len(info.Layers) == 0 {
+		return nil, fmt.Errorf("none of the lake's %d tables has a geometry column", info.Tables)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "[[providers]]\nname = %s\ntype = %s\n", tomlString(name), tomlString(ducklake.Name))
+	fmt.Fprintf(&b, "# snapshot %d, data in %s\n", info.Snapshot, info.DataPath)
+	fmt.Fprintf(&b, "%s = %s\n", ducklake.ConfigKeyCatalog, tomlString(catalog))
+	// Small lines and polygons are left out of low zoom tiles, which would otherwise hold whole tables.
+	fmt.Fprintf(&b, "%s = 1.0\n", ducklake.ConfigKeyMinPixels)
+	src := &fileSource{}
+	for _, l := range info.Layers {
+		fmt.Fprintf(&b, "\n  # %d rows in %d files\n", l.Rows, l.Files)
+		if l.Inlined > 0 {
+			fmt.Fprintf(&b, "  # %d more rows are held in the catalog and are not served until the lake is flushed\n", l.Inlined)
+		}
+		fmt.Fprintf(&b, "  [[providers.layers]]\n  name = %s\n  %s = %s\n", tomlString(l.Name), ducklake.ConfigKeyTable, tomlString(l.Table))
+		if len(l.Fields) > 0 {
+			quoted := make([]string, len(l.Fields))
+			for i, f := range l.Fields {
+				quoted[i] = tomlString(f)
+			}
+			fmt.Fprintf(&b, "  fields = [%s]\n", strings.Join(quoted, ", "))
+		}
+		src.layers = append(src.layers, fileLayer{provider: name, name: l.Name})
+		src.bounds = addBounds(src.bounds, l.Bounds)
+	}
+	src.toml = b.String()
+	return src, nil
 }

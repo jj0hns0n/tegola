@@ -34,7 +34,10 @@ var serverCmd = &cobra.Command{
 	Long: `Use tegola as a vector tile server. Maps tiles will be served at /maps/:map_name/:z/:x/:y
 
 With data files in place of --config (GeoParquet: .parquet, .geoparquet), tegola writes a config
-for them and serves every layer in a map named "files". Use --print-config to see that config.`,
+for them and serves every layer in a map named "files". Use --print-config to see that config.
+
+A DuckLake catalog can be named the same way, as ducklake:sqlite:lake.sqlite,
+ducklake:postgres:dbname=lake, or a .ducklake file. Every table with a geometry column becomes a layer.`,
 	Run: func(cmd *cobra.Command, args []string) {
 		gdcmd.New()
 		gdcmd.OnComplete(provider.Cleanup)
