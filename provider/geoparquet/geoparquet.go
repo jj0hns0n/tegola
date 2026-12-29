@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 
 	"github.com/go-spatial/geom"
@@ -296,8 +297,11 @@ func selectRows(rows []int64, boxes []float32, want *box, minSize float64) []int
 			continue
 		}
 		if minSize > 0 {
+			// The boxes are float32 rounded outward, so a point whose coordinates are not
+			// exact in float32 has a box one step wide. That is still a point.
+			point := b[2] <= math.Nextafter32(b[0], inf32) && b[3] <= math.Nextafter32(b[1], inf32)
 			w, h := float64(b[2]-b[0]), float64(b[3]-b[1])
-			if (w > 0 || h > 0) && w < minSize && h < minSize {
+			if !point && w < minSize && h < minSize {
 				continue
 			}
 		}
@@ -378,3 +382,5 @@ func (l *Layer) emit(ctx context.Context, g *group, rows []int64, fn func(f *pro
 	}
 	return nil
 }
+
+var inf32 = float32(math.Inf(1))
