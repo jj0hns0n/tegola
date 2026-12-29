@@ -7,6 +7,7 @@ import (
 	"os"
 	"sort"
 
+	"github.com/go-spatial/geom"
 	"github.com/parquet-go/parquet-go"
 )
 
@@ -152,3 +153,17 @@ var (
 	bg       = context.Background()
 	errNoPos = errors.New("the delete file has no int64 \"pos\" column")
 )
+
+// DecodeWKB reads a geometry from well known binary: ISO or EWKB, either byte
+// order, with Z and M dropped. Other providers that are handed WKB use it.
+func DecodeWKB(b []byte) (geom.Geometry, error) { return decodeWKB(b) }
+
+// WKBExtent returns the bounding box of a WKB geometry as xmin, ymin, xmax,
+// ymax, without building the geometry. ok is false for an empty geometry.
+func WKBExtent(b []byte) (ext [4]float64, ok bool, err error) {
+	bx, err := wkbBox(b)
+	if err != nil || bx.empty() {
+		return ext, false, err
+	}
+	return [4]float64(bx), true, nil
+}

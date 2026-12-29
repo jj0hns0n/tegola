@@ -258,3 +258,31 @@ func openDuckLake(catalog, name string) (*fileSource, error) {
 	src.toml = b.String()
 	return src, nil
 }
+
+// FileSource is a data file turned into a provider, for RegisterFileSource.
+type FileSource struct {
+	// TOML is the [[providers]] block, with the provider named as the opener was told.
+	TOML string
+	// Layers are the names of the provider's layers.
+	Layers []string
+	// Bounds is the extent of the data in EPSG:4326, or nil.
+	Bounds *geom.Extent
+}
+
+// RegisterFileSource lets a provider that is not compiled into every tegola
+// (one built in a module of its own) serve its files with "tegola serve FILE".
+// ext is the file extension with its dot, in lower case. open is given the
+// absolute path and the name the provider must have in the config.
+func RegisterFileSource(ext string, open func(path, name string) (*FileSource, error)) {
+	fileOpeners[ext] = func(path, name string) (*fileSource, error) {
+		src, err := open(path, name)
+		if err != nil {
+			return nil, err
+		}
+		out := &fileSource{toml: src.TOML, bounds: src.Bounds}
+		for _, l := range src.Layers {
+			out.layers = append(out.layers, fileLayer{provider: name, name: l})
+		}
+		return out, nil
+	}
+}
