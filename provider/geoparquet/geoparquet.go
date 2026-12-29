@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 
 	"github.com/go-spatial/geom"
@@ -55,7 +56,7 @@ func init() {
 // Provider serves the layers of one [[providers]] entry.
 type Provider struct {
 	layers map[string]*Layer
-	cache  *boxCache
+	cache  *Cache
 }
 
 var (
@@ -86,7 +87,7 @@ func NewTileProvider(config dict.Dicter, maps []provider.Map) (provider.Tiler, e
 	}
 	p := &Provider{
 		layers: map[string]*Layer{},
-		cache:  newBoxCache(int64(mb) << 20),
+		cache:  newCache(int64(mb) << 20),
 	}
 
 	layers, err := config.MapSlice(ConfigKeyLayers)
@@ -122,7 +123,7 @@ func NewTileProvider(config dict.Dicter, maps []provider.Map) (provider.Tiler, e
 	return p, nil
 }
 
-func layerFromConfig(name string, lc dict.Dicter, cache *boxCache) (*Layer, error) {
+func layerFromConfig(name string, lc dict.Dicter, cache *Cache) (*Layer, error) {
 	path, err := lc.String(ConfigKeyFilePath, nil)
 	if err != nil {
 		return nil, err
@@ -225,42 +226,7 @@ func (p *Provider) TileFeatures(ctx context.Context, layer string, tile provider
 	if !ok {
 		return fmt.Errorf("geoparquet: layer %q not found", layer)
 	}
-
-	want, err := l.extent(tile.BufferedExtent())
-	if err != nil {
-		return err
-	}
-	var minSize float64
-	if l.minPixels > 0 {
-		plain, err := l.extent(tile.Extent())
-		if err != nil {
-			return err
-		}
-		minSize = l.minPixels * (plain[2] - plain[0]) / 256
-	}
-
-	var rows []int64
-	for gi := range l.groups {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		g := &l.groups[gi]
-		if g.known && !g.box.intersects(&want) {
-			continue
-		}
-		boxes, err := l.rowBoxes(ctx, gi)
-		if err != nil {
-			return fmt.Errorf("geoparquet: layer %q: reading the bounding boxes of row group %d: %w", layer, gi, err)
-		}
-		rows = selectRows(rows[:0], boxes, &want, minSize)
-		if len(rows) == 0 {
-			continue
-		}
-		if err := l.emit(ctx, g, rows, fn); err != nil {
-			return err
-		}
-	}
-	return nil
+	return l.Features(ctx, tile, fn)
 }
 
 // extent converts a Web Mercator extent to the layer's CRS.
@@ -296,8 +262,11 @@ func selectRows(rows []int64, boxes []float32, want *box, minSize float64) []int
 			continue
 		}
 		if minSize > 0 {
+			// The boxes are float32 rounded outward, so a point whose coordinates are not
+			// exact in float32 has a box one step wide. That is still a point.
+			point := b[2] <= math.Nextafter32(b[0], inf32) && b[3] <= math.Nextafter32(b[1], inf32)
 			w, h := float64(b[2]-b[0]), float64(b[3]-b[1])
-			if (w > 0 || h > 0) && w < minSize && h < minSize {
+			if !point && w < minSize && h < minSize {
 				continue
 			}
 		}
@@ -334,7 +303,7 @@ func (l *Layer) emit(ctx context.Context, g *group, rows []int64, fn func(f *pro
 	}
 
 	for k := range feats {
-		feats[k].ID = uint64(g.first + rows[k])
+		feats[k].ID = uint64(g.first + rows[k] + l.idOffset)
 		feats[k].SRID = l.srid
 		feats[k].Tags = make(map[string]interface{}, len(l.fields))
 	}
@@ -378,3 +347,45 @@ func (l *Layer) emit(ctx context.Context, g *group, rows []int64, fn func(f *pro
 	}
 	return nil
 }
+
+// Features passes the features of the file that meet the tile to fn.
+func (l *Layer) Features(ctx context.Context, tile provider.Tile, fn func(f *provider.Feature) error) error {
+	want, err := l.extent(tile.BufferedExtent())
+	if err != nil {
+		return err
+	}
+	var minSize float64
+	if l.minPixels > 0 {
+		plain, err := l.extent(tile.Extent())
+		if err != nil {
+			return err
+		}
+		minSize = l.minPixels * (plain[2] - plain[0]) / 256
+	}
+
+	var rows []int64
+	for gi := range l.groups {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		g := &l.groups[gi]
+		if g.known && !g.box.intersects(&want) {
+			continue
+		}
+		boxes, err := l.rowBoxes(ctx, gi)
+		if err != nil {
+			return fmt.Errorf("geoparquet: layer %q: reading the bounding boxes of row group %d: %w", l.name, gi, err)
+		}
+		rows = selectRows(rows[:0], boxes, &want, minSize)
+		rows = dropDeleted(rows, g.first, l.deleted)
+		if len(rows) == 0 {
+			continue
+		}
+		if err := l.emit(ctx, g, rows, fn); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+var inf32 = float32(math.Inf(1))

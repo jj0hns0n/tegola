@@ -33,9 +33,13 @@ type Layer struct {
 	// minPixels drops lines and polygons whose bounding box is smaller than
 	// this many pixels (1/256 of the tile's width) at the tile's zoom.
 	minPixels float64
-	cache     *boxCache
+	cache     *Cache
 	// bounds is the extent of the data in the layer's CRS, or nil when the file does not give one
 	bounds *box
+	// deleted holds the rows of the file that a table format has deleted, ascending
+	deleted []int64
+	// idOffset is added to the row number to make the feature id
+	idOffset int64
 }
 
 func (l *Layer) Name() string            { return l.name }
@@ -59,7 +63,7 @@ type group struct {
 }
 
 // openLayer opens the file and reads what the footer says about it.
-func openLayer(name, path, geomName, idName string, fieldNames []string, srid uint64, minPixels float64, cache *boxCache) (*Layer, error) {
+func openLayer(name, path, geomName, idName string, fieldNames []string, srid uint64, minPixels float64, cache *Cache) (*Layer, error) {
 	fh, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -69,7 +73,7 @@ func openLayer(name, path, geomName, idName string, fieldNames []string, srid ui
 		fh.Close()
 		return nil, err
 	}
-	l, err := newLayer(name, path, fh, st.Size(), geomName, idName, fieldNames, srid, minPixels, cache)
+	l, err := newLayerOpts(path, fh, st.Size(), Options{Name: name, GeomField: geomName, IDField: idName, Fields: fieldNames, SRID: srid, MinPixels: minPixels, Cache: cache})
 	if err != nil {
 		fh.Close()
 		return nil, err
@@ -78,10 +82,28 @@ func openLayer(name, path, geomName, idName string, fieldNames []string, srid ui
 	return l, nil
 }
 
-func newLayer(name, path string, r io.ReaderAt, size int64, geomName, idName string, fieldNames []string, srid uint64, minPixels float64, cache *boxCache) (*Layer, error) {
+func newLayer(name, path string, r io.ReaderAt, size int64, geomName, idName string, fieldNames []string, srid uint64, minPixels float64, cache *Cache) (*Layer, error) {
+	return newLayerOpts(path, r, size, Options{Name: name, GeomField: geomName, IDField: idName, Fields: fieldNames, SRID: srid, MinPixels: minPixels, Cache: cache})
+}
+
+func newLayerOpts(path string, r io.ReaderAt, size int64, o Options) (*Layer, error) {
+	name, geomName, idName, fieldNames, srid, minPixels, cache := o.Name, o.GeomField, o.IDField, o.Fields, o.SRID, o.MinPixels, o.Cache
+	if cache == nil {
+		cache = newCache(0)
+	}
 	f, err := parquet.OpenFile(r, size, parquet.SkipBloomFilters(true))
 	if err != nil {
 		return nil, fmt.Errorf("opening parquet file: %w", err)
+	}
+	if o.IDFieldID > 0 {
+		if c := columnByID(f.Root(), o.IDFieldID); c != nil {
+			idName = c.Name()
+		}
+	}
+	if o.GeomFieldID > 0 {
+		if c := columnByID(f.Root(), o.GeomFieldID); c != nil {
+			geomName = c.Name()
+		}
 	}
 	d, err := describe(f, geomName)
 	if err != nil {
@@ -92,6 +114,7 @@ func newLayer(name, path string, r io.ReaderAt, size int64, geomName, idName str
 		geomCol: d.column, cover: d.cover,
 		srid: d.srid, geomType: d.geomType,
 		minPixels: minPixels, cache: cache,
+		deleted: o.Deleted, idOffset: o.IDOffset,
 	}
 	if srid != 0 {
 		l.srid = srid
@@ -123,7 +146,32 @@ func newLayer(name, path string, r io.ReaderAt, size int64, geomName, idName str
 	for _, c := range l.cover {
 		skip[c] = true
 	}
-	if fieldNames == nil {
+	if o.Columns != nil {
+		for _, ref := range o.Columns {
+			var c *parquet.Column
+			if ref.FieldID > 0 {
+				c = columnByID(root, ref.FieldID)
+			}
+			if c == nil && ref.Source != "" {
+				c = root.Column(ref.Source)
+			}
+			// A file written before the column was added does not have it; its rows go without the tag.
+			if c == nil || skip[c] {
+				continue
+			}
+			fd, ok := newField(c)
+			if !ok && ref.Text && c.Leaf() && c.MaxRepetitionLevel() == 0 && c.Type().Kind() == parquet.ByteArray {
+				// A writer may leave the string annotation off a column its catalog types as text.
+				fd = field{col: c, typeName: "String", conv: func(v parquet.Value) any { return string(v.ByteArray()) }}
+				ok = true
+			}
+			if !ok {
+				continue
+			}
+			fd.name = ref.Name
+			l.fields = append(l.fields, fd)
+		}
+	} else if fieldNames == nil {
 		// every column that can be a tag
 		eachLeaf(root, func(c *parquet.Column) {
 			if skip[c] {
@@ -560,9 +608,9 @@ type cacheEntry struct {
 	size  int64
 }
 
-// boxCache keeps row boxes up to a number of bytes, dropping the least recently
+// Cache keeps row boxes up to a number of bytes, dropping the least recently
 // used first.
-type boxCache struct {
+type Cache struct {
 	mu   sync.Mutex
 	max  int64
 	held int64
@@ -570,11 +618,11 @@ type boxCache struct {
 	m    map[cacheKey]*cacheEntry
 }
 
-func newBoxCache(max int64) *boxCache {
-	return &boxCache{max: max, m: map[cacheKey]*cacheEntry{}}
+func newCache(max int64) *Cache {
+	return &Cache{max: max, m: map[cacheKey]*cacheEntry{}}
 }
 
-func (c *boxCache) get(key cacheKey, load func() ([]float32, error)) ([]float32, error) {
+func (c *Cache) get(key cacheKey, load func() ([]float32, error)) ([]float32, error) {
 	c.mu.Lock()
 	e := c.m[key]
 	if e == nil {

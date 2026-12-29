@@ -26,7 +26,7 @@ type FileInfo struct {
 // without reading any rows. It returns the same errors a layer of the file
 // would give at start up.
 func Inspect(path string) (*FileInfo, error) {
-	l, err := openLayer("", path, "", "", nil, 0, 0, newBoxCache(0))
+	l, err := openLayer("", path, "", "", nil, 0, 0, newCache(0))
 	if err != nil {
 		return nil, err
 	}

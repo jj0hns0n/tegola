@@ -458,7 +458,7 @@ func TestConfigErrors(t *testing.T) {
 
 // The cache must stay within its limit and still answer.
 func TestBoxCacheEvicts(t *testing.T) {
-	c := newBoxCache(100 * 4)
+	c := newCache(100 * 4)
 	l := &Layer{}
 	loads := 0
 	load := func() ([]float32, error) { loads++; return make([]float32, 40), nil }
@@ -480,5 +480,22 @@ func TestBoxCacheEvicts(t *testing.T) {
 	c.get(cacheKey{l, 4}, load)
 	if loads != before {
 		t.Errorf("a cached entry was loaded again")
+	}
+}
+
+// A point whose coordinates are not exact in float32 has a row box one float32
+// step wide after the outward rounding. min_feature_pixels must still keep it.
+func TestSelectRowsKeepsInexactPoints(t *testing.T) {
+	x, y := 5.1, 55.3 // neither is exact in float32
+	boxes := []float32{
+		down32(x), down32(y), up32(x), up32(y), // a point
+		5, 55, 5, 55, // a point with exact coordinates
+		5, 55, 5.001, 55.001, // a small polygon
+		5, 55, 9, 59, // a large polygon
+	}
+	want := box{0, 50, 10, 60}
+	got := selectRows(nil, boxes, &want, 0.5)
+	if len(got) != 3 || got[0] != 0 || got[1] != 1 || got[2] != 3 {
+		t.Errorf("rows %v, want [0 1 3]", got)
 	}
 }
