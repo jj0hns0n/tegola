@@ -37,7 +37,7 @@ Every table and view with a `GEOMETRY` column becomes a layer.
 - `database` (string): [Optional] a database file. An in-memory database is used when it is not set.
 - `read_only` (bool): [Optional] open the file read only. Defaults to true for a file.
 - `init` ([]string): [Optional] statements run once when the database is opened: `ATTACH`, `LOAD`,
-  `SET`, `CREATE VIEW`.
+  `CREATE VIEW`. `USE` and `SET` statements are run again on every connection the provider opens.
 - `srid` (int): [Optional] 4326 or 3857, for geometry columns that do not state a CRS. Defaults to 4326.
 
 ## Layer properties

@@ -207,17 +207,32 @@ func NewTileProvider(config dict.Dicter, maps []provider.Map) (provider.Tiler, e
 
 // Open opens a database file, or an in-memory database when path is empty, and
 // runs the init statements once.
+//
+// The driver calls its init function for every connection of the pool, and a
+// statement such as ATTACH or CREATE VIEW changes the whole database and fails
+// the second time. So the statements run in full on the first connection only.
+// USE and SET act on one connection, and are run again on each later one.
 func Open(path string, readOnly bool, initSQL []string) (*sql.DB, error) {
 	dsn := path
 	if path != "" && readOnly {
 		dsn += "?access_mode=read_only"
 	}
+	var (
+		mu   sync.Mutex
+		done bool
+	)
 	connector, err := duck.NewConnector(dsn, func(execer driver.ExecerContext) error {
+		mu.Lock()
+		defer mu.Unlock()
 		for _, stmt := range initSQL {
+			if done && !perConnection(stmt) {
+				continue
+			}
 			if _, err := execer.ExecContext(context.Background(), stmt, nil); err != nil {
 				return fmt.Errorf("init statement %q: %w", stmt, err)
 			}
 		}
+		done = true
 		return nil
 	})
 	if err != nil {
@@ -229,6 +244,14 @@ func Open(path string, readOnly bool, initSQL []string) (*sql.DB, error) {
 		return nil, err
 	}
 	return db, nil
+}
+
+// perConnection reports whether an init statement acts on the connection that
+// runs it, and so has to be run on every connection: USE and SET.
+func perConnection(stmt string) bool {
+	word, _, _ := strings.Cut(strings.TrimSpace(stmt), " ")
+	word = strings.ToUpper(word)
+	return word == "USE" || word == "SET"
 }
 
 // Table is a table or view with a GEOMETRY column.

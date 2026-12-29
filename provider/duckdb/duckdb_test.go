@@ -199,6 +199,40 @@ func TestInitAndParquet(t *testing.T) {
 	}
 }
 
+// The driver opens a connection for each concurrent query and runs the init
+// function on each. Statements that change the database must run once only,
+// and USE must hold on every connection.
+func TestInitOnEveryConnection(t *testing.T) {
+	other := filepath.Join(t.TempDir(), "other.duckdb")
+	db, err := Open("", false, []string{
+		"ATTACH '" + other + "' AS other",
+		"CREATE TABLE other.pts AS SELECT i AS id FROM range(7) t(i)",
+		"CREATE VIEW v AS SELECT * FROM other.pts",
+		"USE other",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	var conns []*sql.Conn
+	for i := 0; i < 4; i++ {
+		c, err := db.Conn(ctx)
+		if err != nil {
+			t.Fatalf("connection %d: %v", i, err)
+		}
+		conns = append(conns, c)
+	}
+	for i, c := range conns {
+		var n int
+		// pts is found without its database name only where USE was run
+		if err := c.QueryRowContext(ctx, "SELECT count(*) FROM pts").Scan(&n); err != nil || n != 7 {
+			t.Errorf("connection %d: %d rows, %v", i, n, err)
+		}
+		c.Close()
+	}
+}
+
 func TestFileConfig(t *testing.T) {
 	path := makeDB(t)
 	toml, layers, bounds, err := FileConfig(path, "db")
